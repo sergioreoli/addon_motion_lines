@@ -1,7 +1,7 @@
 bl_info = {
     "name": "Motion Lines",
     "author": "Motion Lines Addon",
-    "version": (1, 3, 0),
+    "version": (1, 4, 0),
     "blender": (3, 6, 0),
     "location": "View3D > Sidebar (N) > Motion Lines",
     "description": "Adds anime-style speed lines to any mesh using Geometry Nodes",
@@ -9,10 +9,11 @@ bl_info = {
 }
 
 import bpy
+import numpy as np
 from bpy.props import FloatProperty, FloatVectorProperty, IntProperty
 from mathutils import Vector
 
-TREE_NAME = "MotionLines_GN_v3"
+TREE_NAME = "MotionLines_GN_v4"
 MAT_NAME = "MotionLines_Mat"
 MOD_NAME = "MotionLines"
 ATTR_NAME = "line_color"
@@ -28,6 +29,7 @@ DEFAULTS = dict(
     speed=0.12,
     loop_distance=6.0,
     seed=3,
+    max_lines=1000,
 )
 
 
@@ -35,11 +37,23 @@ DEFAULTS = dict(
 # Helpers
 # ----------------------------------------------------------------------
 def local_size(obj):
-    """Largest local bounding box extent (a radius-1 sphere gives 2)."""
-    xs = [v[0] for v in obj.bound_box]
-    ys = [v[1] for v in obj.bound_box]
-    zs = [v[2] for v in obj.bound_box]
-    return max(max(xs) - min(xs), max(ys) - min(ys), max(zs) - min(zs), 1e-6)
+    """Largest local extent of the ORIGINAL mesh (a radius-1 sphere gives 2).
+
+    Reads the mesh data directly instead of obj.bound_box, because bound_box can
+    reflect the evaluated result (including the lines themselves), which makes
+    the size grow every time settings are rewritten.
+    """
+    if obj.mode == 'EDIT':
+        obj.update_from_editmode()
+    me = obj.data
+    n = len(me.vertices)
+    if n == 0:
+        return 2.0
+    co = np.empty(n * 3, dtype=np.float32)
+    me.vertices.foreach_get("co", co)
+    co = co.reshape(-1, 3)
+    ext = float((co.max(axis=0) - co.min(axis=0)).max())
+    return max(ext, 1e-6)
 
 
 def get_line_material():
@@ -97,6 +111,10 @@ def get_tree():
     s.min_value = 0.001
     s = I.new("NodeSocketInt", "Seed")
     s.default_value = 3
+    s = I.new("NodeSocketInt", "Max Lines")
+    s.default_value = 1000
+    s.min_value = 1
+    s.max_value = 20000
 
     tree.outputs.new("NodeSocketGeometry", "Geometry")
     N, L = tree.nodes, tree.links
@@ -115,7 +133,34 @@ def get_tree():
     distribute = node("GeometryNodeDistributePointsOnFaces", -1150, 250)
     distribute.distribute_method = 'RANDOM'
     L.new(gin.outputs["Geometry"], distribute.inputs["Mesh"])
-    L.new(gin.outputs["Density"], distribute.inputs["Density"])
+
+    # --- Safety cap: density is clamped so the point count never exceeds Max Lines ---
+    face_area = node("GeometryNodeInputMeshFaceArea", -1500, 600, "Face area")
+    area_stat = node("GeometryNodeAttributeStatistic", -1300, 600, "Total area")
+    area_stat.data_type = 'FLOAT'
+    area_stat.domain = 'FACE'
+    L.new(gin.outputs["Geometry"], area_stat.inputs["Geometry"])
+    stat_in = next(x for x in area_stat.inputs
+                   if x.name == "Attribute" and x.type == 'VALUE')
+    L.new(face_area.outputs["Area"], stat_in)
+    stat_sum = next(x for x in area_stat.outputs
+                    if x.name == "Sum" and x.type == 'VALUE')
+
+    area_safe = node("ShaderNodeMath", -1150, 600, "Area (min 1e-6)")
+    area_safe.operation = 'MAXIMUM'
+    area_safe.inputs[1].default_value = 1e-6
+    L.new(stat_sum, area_safe.inputs[0])
+
+    cap_div = node("ShaderNodeMath", -1150, 450, "Max Lines / Area")
+    cap_div.operation = 'DIVIDE'
+    L.new(gin.outputs["Max Lines"], cap_div.inputs[0])
+    L.new(area_safe.outputs[0], cap_div.inputs[1])
+
+    eff_density = node("ShaderNodeMath", -1150, 300, "Effective density")
+    eff_density.operation = 'MINIMUM'
+    L.new(gin.outputs["Density"], eff_density.inputs[0])
+    L.new(cap_div.outputs[0], eff_density.inputs[1])
+    L.new(eff_density.outputs[0], distribute.inputs["Density"])
     L.new(gin.outputs["Seed"], distribute.inputs["Seed"])
 
     # Seed offsets so each random node differs
@@ -219,8 +264,13 @@ def get_tree():
     L.new(fcurve.outputs[0], mul_thick.inputs[0])
     L.new(gin.outputs["Thickness"], mul_thick.inputs[1])
 
+    resample = node("GeometryNodeResampleCurve", 280, 250, "Resample")
+    resample.mode = 'COUNT'
+    resample.inputs["Count"].default_value = 12
+    L.new(realize.outputs[0], resample.inputs["Curve"])
+
     set_radius = node("GeometryNodeSetCurveRadius", 500, 250)
-    L.new(realize.outputs[0], set_radius.inputs["Curve"])
+    L.new(resample.outputs["Curve"], set_radius.inputs["Curve"])
     L.new(mul_thick.outputs[0], set_radius.inputs["Radius"])
 
     # --- Volume ---
@@ -279,6 +329,7 @@ def write_settings(obj, mod, st):
         "Speed": st["speed"] * k,
         "Loop Distance": st["loop_distance"] * k,
         "Seed": st["seed"],
+        "Max Lines": int(st["max_lines"]),
     }
     for name, val in values.items():
         mod[tree.inputs[name].identifier] = val
@@ -323,6 +374,9 @@ class MOTIONLINES_OT_add(bpy.types.Operator):
     loop_distance: FloatProperty(name="Loop Distance", default=6.0, min=0.001,
                                  description="Relative to object size")
     seed: IntProperty(name="Seed", default=3)
+    max_lines: IntProperty(
+        name="Max Lines", default=DEFAULTS["max_lines"], min=1, max=20000,
+        description="Hard cap on the number of lines (protects against running out of memory)")
 
     @classmethod
     def poll(cls, context):
@@ -348,6 +402,7 @@ class MOTIONLINES_OT_add(bpy.types.Operator):
                 speed=self.speed,
                 loop_distance=self.loop_distance,
                 seed=self.seed,
+                max_lines=self.max_lines,
             ))
             count += 1
 
@@ -383,11 +438,13 @@ class MOTIONLINES_OT_remove(bpy.types.Operator):
 class MOTIONLINES_OT_set_direction(bpy.types.Operator):
     bl_idname = "object.set_motion_lines_direction"
     bl_label = "Set Direction"
-    bl_description = "Set the motion lines direction along the object's local Y axis"
+    bl_description = "Set the motion lines direction along the object's local X or Y axis"
     bl_options = {'REGISTER', 'UNDO'}
 
     axis: bpy.props.EnumProperty(
-        items=[('POS_Y', "+Y", "Lines point toward +Y"),
+        items=[('POS_X', "+X", "Lines point toward +X"),
+               ('NEG_X', "-X", "Lines point toward -X"),
+               ('POS_Y', "+Y", "Lines point toward +Y"),
                ('NEG_Y', "-Y", "Lines point toward -Y")],
         default='NEG_Y', options={'SKIP_SAVE'})
 
@@ -396,7 +453,12 @@ class MOTIONLINES_OT_set_direction(bpy.types.Operator):
         return any(o.modifiers.get(MOD_NAME) for o in context.selected_objects)
 
     def execute(self, context):
-        value = (0.0, 1.0, 0.0) if self.axis == 'POS_Y' else (0.0, -1.0, 0.0)
+        value = {
+            'POS_X': (1.0, 0.0, 0.0),
+            'NEG_X': (-1.0, 0.0, 0.0),
+            'POS_Y': (0.0, 1.0, 0.0),
+            'NEG_Y': (0.0, -1.0, 0.0),
+        }[self.axis]
         for obj in context.selected_objects:
             mod = obj.modifiers.get(MOD_NAME)
             if mod and mod.node_group:
@@ -453,7 +515,12 @@ class MOTIONLINES_PT_panel(bpy.types.Panel):
                     continue
                 col.prop(mod, f'["{sock.identifier}"]', text=sock.name)
             col.separator()
-            col.label(text="Direction (local Y):")
+            col.label(text="Direction (local):")
+            row = col.row(align=True)
+            op = row.operator("object.set_motion_lines_direction", text="+X")
+            op.axis = 'POS_X'
+            op = row.operator("object.set_motion_lines_direction", text="-X")
+            op.axis = 'NEG_X'
             row = col.row(align=True)
             op = row.operator("object.set_motion_lines_direction", text="+Y")
             op.axis = 'POS_Y'
